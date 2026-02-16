@@ -101,8 +101,8 @@ impl FastNonceTracker {
 /// Ultra-fast nonce tracker for single address use case
 /// Eliminates ALL mutex contention by using only atomic operations
 pub struct UltraFastNonceTracker {
-    next_nonce: AtomicU64,
-    last_confirmed: AtomicU64,
+    next_nonce: Arc<AtomicU64>,
+    last_confirmed: Arc<AtomicU64>,
     address: Address,
     _sync_task: Option<JoinHandle<()>>,
 }
@@ -111,72 +111,75 @@ impl UltraFastNonceTracker {
     /// Create a new ultra-fast nonce tracker
     pub fn new(initial_nonce: U256, address: Address) -> Self {
         Self {
-            next_nonce: AtomicU64::new(initial_nonce.as_u64()),
-            last_confirmed: AtomicU64::new(initial_nonce.as_u64()),
+            next_nonce: Arc::new(AtomicU64::new(initial_nonce.as_u64())),
+            last_confirmed: Arc::new(AtomicU64::new(initial_nonce.as_u64())),
             address,
             _sync_task: None,
         }
     }
-    
+
     /// Get the next nonce - completely lock-free and non-blocking
     #[inline]
     pub fn get_next_nonce(&self) -> U256 {
         U256::from(self.next_nonce.fetch_add(1, Ordering::SeqCst))
     }
-    
+
     /// Start background sync task - call once during initialization
     pub async fn start_sync_task(&mut self, provider: Arc<Provider<Http>>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         // Immediately sync with blockchain
         if let Ok(chain_nonce) = provider.get_transaction_count(self.address, None).await {
             let chain_nonce_u64 = chain_nonce.as_u64();
             let current = self.next_nonce.load(Ordering::SeqCst);
-            
-            // Update last confirmed
+
             self.last_confirmed.store(chain_nonce_u64, Ordering::SeqCst);
-            
-            // Initialize with chain nonce if it's ahead
+
             if chain_nonce_u64 >= current {
                 info!("UltraFast: Initializing nonce with blockchain value {}", chain_nonce_u64);
                 self.next_nonce.store(chain_nonce_u64, Ordering::SeqCst);
             }
         }
-        
-        let next_nonce = &self.next_nonce;
-        let last_confirmed = &self.last_confirmed;
+
+        // Share the actual atomic values with the background task (not copies!)
+        let next_nonce = self.next_nonce.clone();
+        let last_confirmed = self.last_confirmed.clone();
         let address = self.address;
-        
-        // Clone the atomic references for the background task
-        let next_nonce_clone = Arc::new(AtomicU64::new(next_nonce.load(Ordering::SeqCst)));
-        let last_confirmed_clone = Arc::new(AtomicU64::new(last_confirmed.load(Ordering::SeqCst)));
-        
-        // Sync current values
-        next_nonce_clone.store(next_nonce.load(Ordering::SeqCst), Ordering::SeqCst);
-        last_confirmed_clone.store(last_confirmed.load(Ordering::SeqCst), Ordering::SeqCst);
-        
+
         let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2)); // More frequent sync
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
             loop {
                 interval.tick().await;
                 if let Ok(chain_nonce) = provider.get_transaction_count(address, None).await {
                     let chain_nonce_u64 = chain_nonce.as_u64();
-                    let current = next_nonce_clone.load(Ordering::SeqCst);
-                    
-                    // Update last confirmed
-                    last_confirmed_clone.store(chain_nonce_u64, Ordering::SeqCst);
-                    
-                    // Only update if blockchain is ahead (handles external transactions)
+                    let current = next_nonce.load(Ordering::SeqCst);
+
+                    last_confirmed.store(chain_nonce_u64, Ordering::SeqCst);
+
+                    // Only update if blockchain is ahead (handles confirmed transactions)
                     if chain_nonce_u64 > current {
                         info!("UltraFast: Chain nonce {} ahead of current {}, updating", chain_nonce_u64, current);
-                        next_nonce_clone.store(chain_nonce_u64, Ordering::SeqCst);
+                        next_nonce.store(chain_nonce_u64, Ordering::SeqCst);
                     }
                 }
             }
         });
-        
+
         self._sync_task = Some(handle);
         Ok(())
     }
-    
+
+    /// Force-sync the nonce counter with the on-chain value
+    pub async fn force_sync(&self, provider: &Provider<Http>) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let chain_nonce = provider.get_transaction_count(self.address, None).await?;
+        let chain_nonce_u64 = chain_nonce.as_u64();
+        let current = self.next_nonce.load(Ordering::SeqCst);
+        if chain_nonce_u64 > current {
+            info!("UltraFast: Force-syncing nonce from {} to {}", current, chain_nonce_u64);
+            self.next_nonce.store(chain_nonce_u64, Ordering::SeqCst);
+        }
+        self.last_confirmed.store(chain_nonce_u64, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Get last confirmed nonce
     #[inline]
     pub fn get_last_confirmed(&self) -> U256 {
@@ -542,6 +545,19 @@ impl NonceManager {
         } else {
             Err(anyhow!("Ultra-fast tracker not configured"))
         }
+    }
+
+    /// Force-sync the ultra-fast tracker with the on-chain nonce.
+    /// Call this after nonce errors to immediately update the counter.
+    pub async fn force_sync_ultra_fast(&self, provider: &Provider<Http>) -> Result<()> {
+        if let Some(ultra_tracker) = &self.ultra_fast_tracker {
+            let tracker_guard = ultra_tracker.lock().await;
+            if let Some(tracker) = tracker_guard.as_ref() {
+                tracker.force_sync(provider).await
+                    .map_err(|e| anyhow!("Failed to force-sync ultra-fast nonce: {}", e))?;
+            }
+        }
+        Ok(())
     }
 }
 

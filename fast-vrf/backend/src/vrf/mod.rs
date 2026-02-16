@@ -11,3 +11,5 @@ pub mod metrics;
 pub mod websocket;
 pub mod processor;
 pub mod monitoring;
+pub mod rpc_rate_limiter;
+pub mod tx_batcher;

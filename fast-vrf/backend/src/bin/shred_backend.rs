@@ -33,7 +33,7 @@ async fn main() -> Result<()> {
         config.rpc_url.clone(),
         config.private_key.clone(),
         config.vrf_address,
-        32, // Increased concurrency limit
+        64, // Concurrency limit (batcher prevents RPC rate limiting)
         config.monitoring_url.clone(), // Pass monitoring URL for metrics reporting
         None, // Use default gas price configuration
     ).await?);

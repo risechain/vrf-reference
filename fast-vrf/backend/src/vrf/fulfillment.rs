@@ -11,6 +11,7 @@ use rand_chacha::ChaCha20Rng;
 use super::types::RequestRaisedFilter;
 use ethers::utils::{keccak256, hex};
 use super::metrics::VrfMetrics;
+use super::tx_batcher::TransactionBatcher;
 
 /// Custom error types for VRF fulfillment operations
 #[derive(Debug)]
@@ -21,6 +22,7 @@ pub enum FulfillmentError {
     TransactionRevertedError(String),
     NetworkError(String),
     TimeoutError(String),
+    RateLimitError(String),
     OtherError(String),
 }
 
@@ -34,6 +36,7 @@ impl fmt::Display for FulfillmentError {
             FulfillmentError::TransactionRevertedError(s) => write!(f, "Transaction reverted: {}", s),
             FulfillmentError::NetworkError(s) => write!(f, "Network error: {}", s),
             FulfillmentError::TimeoutError(s) => write!(f, "Timeout error: {}", s),
+            FulfillmentError::RateLimitError(s) => write!(f, "Rate limited: {}", s),
             FulfillmentError::OtherError(s) => write!(f, "Other error: {}", s),
         }
     }
@@ -42,9 +45,21 @@ impl fmt::Display for FulfillmentError {
 // Implement StdError for FulfillmentError
 impl StdError for FulfillmentError {}
 
+impl FulfillmentError {
+    /// Returns true if this error is a rate limit and should trigger backoff, not gas bumps
+    pub fn is_rate_limit(&self) -> bool {
+        matches!(self, FulfillmentError::RateLimitError(_))
+    }
+}
+
 /// Helper function to classify errors
 pub fn classify_error(err: &str) -> FulfillmentError {
-    if err.contains("nonce") {
+    // Rate limit errors (Cloudflare HTTP 1015, HTTP 429, explicit rate limit messages)
+    if err.contains("1015") || err.contains("429") || err.contains("rate limit")
+        || err.contains("Too Many Requests") || err.contains("rate_limit")
+    {
+        FulfillmentError::RateLimitError(err.to_string())
+    } else if err.contains("nonce") {
         FulfillmentError::NonceError(err.to_string())
     } else if err.contains("replacement transaction underpriced") || err.contains("transaction underpriced") {
         FulfillmentError::UnderpricedError(err.to_string())
@@ -69,6 +84,7 @@ pub async fn process_vrf_request(
     nonce_manager: Option<&super::nonce_manager::NonceManager>,
     metrics: Option<&VrfMetrics>,
     cached_gas_price: Option<U256>,
+    batcher: Option<&TransactionBatcher>,
 ) -> Result<()> {
     // Ensure we're generating at least one random number
     let num_to_generate = if request.num_numbers > 0 { 
@@ -206,104 +222,187 @@ pub async fn process_vrf_request(
     
     // Gas limit for all transactions
     let gas_limit = 500_000;
-    
+
     // Attempt to send transaction up to MAX_ATTEMPTS times
-    const MAX_ATTEMPTS: usize = 10;
-    
+    const MAX_ATTEMPTS: usize = 5;
+
     let mut attempt = 0;
     let current_nonce = starting_nonce;
-    let mut gas_price = network_gas_price;
-    
+    let gas_price = network_gas_price;
+
     while attempt < MAX_ATTEMPTS {
         attempt += 1;
-        info!("Attempt {}/{}: Fulfilling request #{} with nonce {}", 
+        info!("Attempt {}/{}: Fulfilling request #{} with nonce {}",
              attempt, MAX_ATTEMPTS, request.request_id, current_nonce.as_u64());
-        
-        // Send transaction with current parameters
-        match call.clone()
-            .gas(gas_limit)
-            .gas_price(gas_price)
-            .nonce(current_nonce)
-            .send()
-            .await
-        {
-            Ok(tx) => {
-                let tx_hash = tx.tx_hash();
-                info!("📤 Attempt {}/{}: Sent tx for request #{} with gas {} wei: {}", 
-                     attempt, MAX_ATTEMPTS, request.request_id, gas_price, tx_hash);
-                
-                // Log transaction details
-                info!("📋 TX: {} | From: {} | To: {} | Nonce: {} | Gas: {} wei", 
-                      tx_hash,
-                      wallet.address(),
-                      contract.address(),
-                      current_nonce,
-                      gas_price);
-                
-                // Mark transaction as submitted in nonce manager if available
-                if let Some(nm) = nonce_manager {
-                    nm.mark_transaction_submitted(
-                        wallet.address(),
-                        "staging", 
-                        current_nonce, 
-                        tx_hash
-                    ).await;
-                }
-                
-                // Record transaction submission in metrics if available
-                if let Some(m) = metrics {
-                    m.record_tx_submitted(request.request_id);
-                    m.increment_request();
-                }
 
-                // Wait 3 seconds for receipt
-                info!("⏱️ Waiting 3 seconds for receipt...");
-                
-                // Check for receipt
-                match tx.await {
-                    Ok(receipt) => {
-                        if let Some(receipt) = receipt {
-                            info!("✅ Transaction confirmed: {}", receipt.transaction_hash);
-                            return Ok(());
-                        } else {
-                            error!("❌ Transaction receipt is None");
-                            if attempt < MAX_ATTEMPTS {
-                                // Increase gas by 50% for next attempt
-                                gas_price = gas_price + (gas_price / 2);
-                                info!("⚠️ Retrying with gas {} wei and nonce {}", gas_price, current_nonce);
-                                continue;
-                            } else {
-                                return Err(FulfillmentError::TimeoutError("Failed to get receipt after max attempts".to_string()).into());
+        if let Some(batcher) = batcher {
+            // Batcher path: sign transaction manually and submit via JSON-RPC batch.
+            // This avoids individual HTTP requests per tx, preventing rate limiting.
+            let mut tx = call.tx.clone();
+            tx.set_gas(U256::from(gas_limit));
+            tx.set_gas_price(gas_price);
+            tx.set_nonce(current_nonce);
+            tx.set_chain_id(wallet.chain_id());
+
+            let signature = match wallet.sign_transaction(&tx).await {
+                Ok(sig) => sig,
+                Err(e) => {
+                    error!("Failed to sign tx for request #{}: {}", request.request_id, e);
+                    if attempt >= MAX_ATTEMPTS {
+                        return Err(anyhow!("Failed to sign transaction: {}", e));
+                    }
+                    let backoff = 500 * 2u64.pow(attempt as u32 - 1);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                    continue;
+                }
+            };
+
+            let raw_bytes = tx.rlp_signed(&signature);
+            let raw_hex = format!("0x{}", hex::encode(&raw_bytes));
+
+            match batcher.submit(raw_hex).await {
+                Ok(result) => {
+                    if let Some(hash_str) = result.get("result").and_then(|v| v.as_str()) {
+                        if let Ok(tx_hash) = hash_str.parse::<H256>() {
+                            info!("Sent tx via batcher for request #{}: {}",
+                                 request.request_id, tx_hash);
+
+                            if let Some(nm) = nonce_manager {
+                                nm.mark_transaction_submitted(
+                                    wallet.address(), "staging", current_nonce, tx_hash
+                                ).await;
                             }
-                        }
-                    },
-                    Err(e) => {
-                        error!("❌ Transaction failed: {}", e);
-                        if attempt < MAX_ATTEMPTS {
-                            // Increase gas by 50% for next attempt
-                            gas_price = gas_price + (gas_price / 2);
-                            info!("⚠️ Retrying with gas {} wei and nonce {}", gas_price, current_nonce);
-                            continue;
-                        } else {
-                            return Err(FulfillmentError::TimeoutError("Failed to get receipt after max attempts".to_string()).into());
+                            if let Some(m) = metrics {
+                                m.record_tx_submitted(request.request_id);
+                                m.increment_request();
+                            }
+                            return Ok(());
                         }
                     }
-                }
-            },
-            Err(e) => {
-                error!("❌ Failed to send transaction: {}", e);
-                if attempt < MAX_ATTEMPTS {
-                    // Increase gas by 50% for next attempt
-                    gas_price = gas_price + (gas_price / 2);
-                    info!("⚠️ Retrying with gas {} wei and nonce {}", gas_price, current_nonce);
+                    let err_msg = format!("Unexpected batcher response: {:?}", result);
+                    error!("{}", err_msg);
+                    if attempt >= MAX_ATTEMPTS {
+                        return Err(anyhow!(err_msg));
+                    }
+                    let backoff = 500 * 2u64.pow(attempt as u32 - 1);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
                     continue;
-                } else {
-                    return Err(FulfillmentError::TimeoutError("Failed to send transaction after max attempts".to_string()).into());
+                }
+                Err(e) => {
+                    let classified = classify_error(&e);
+                    error!("Batcher error for request #{}: {}", request.request_id, classified);
+
+                    // Nonce errors: return immediately so the outer loop can get a fresh nonce.
+                    // Retrying with the same stale nonce is always futile.
+                    if matches!(classified, FulfillmentError::NonceError(_) | FulfillmentError::UnderpricedError(_)) {
+                        return Err(classified.into());
+                    }
+
+                    if classified.is_rate_limit() {
+                        let backoff = 1000 * 2u64.pow(attempt as u32 - 1);
+                        info!("Rate limited, backing off {}ms", backoff);
+                        tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                        continue;
+                    }
+
+                    if attempt >= MAX_ATTEMPTS {
+                        return Err(FulfillmentError::TimeoutError(
+                            format!("Failed after {} attempts: {}", MAX_ATTEMPTS, e)
+                        ).into());
+                    }
+                    let backoff = 500 * 2u64.pow(attempt as u32 - 1);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                    continue;
+                }
+            }
+        } else {
+            // Direct send path (no batching)
+            match call.clone()
+                .gas(gas_limit)
+                .gas_price(gas_price)
+                .nonce(current_nonce)
+                .send()
+                .await
+            {
+                Ok(tx) => {
+                    let tx_hash = tx.tx_hash();
+                    info!("Sent tx for request #{} with gas {} wei: {}",
+                         request.request_id, gas_price, tx_hash);
+
+                    if let Some(nm) = nonce_manager {
+                        nm.mark_transaction_submitted(
+                            wallet.address(), "staging", current_nonce, tx_hash
+                        ).await;
+                    }
+                    if let Some(m) = metrics {
+                        m.record_tx_submitted(request.request_id);
+                        m.increment_request();
+                    }
+
+                    match tx.await {
+                        Ok(receipt) => {
+                            if let Some(receipt) = receipt {
+                                info!("Transaction confirmed for request #{}: {}",
+                                     request.request_id, receipt.transaction_hash);
+                                return Ok(());
+                            } else {
+                                error!("Transaction receipt is None for request #{}",
+                                     request.request_id);
+                                let backoff = 500 * 2u64.pow(attempt as u32 - 1);
+                                tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                                continue;
+                            }
+                        },
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            let classified = classify_error(&err_str);
+                            error!("Transaction failed for request #{}: {}",
+                                 request.request_id, classified);
+
+                            if classified.is_rate_limit() {
+                                let backoff = 1000 * 2u64.pow(attempt as u32 - 1);
+                                info!("Rate limited, backing off {}ms before retry", backoff);
+                                tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                                continue;
+                            }
+
+                            if attempt >= MAX_ATTEMPTS {
+                                return Err(FulfillmentError::TimeoutError(
+                                    format!("Failed after {} attempts: {}", MAX_ATTEMPTS, err_str)
+                                ).into());
+                            }
+                            let backoff = 500 * 2u64.pow(attempt as u32 - 1);
+                            tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                            continue;
+                        }
+                    }
+                },
+                Err(e) => {
+                    let err_str = e.to_string();
+                    let classified = classify_error(&err_str);
+                    error!("Failed to send tx for request #{}: {}",
+                         request.request_id, classified);
+
+                    if classified.is_rate_limit() {
+                        let backoff = 1000 * 2u64.pow(attempt as u32 - 1);
+                        info!("Rate limited, backing off {}ms before retry", backoff);
+                        tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                        continue;
+                    }
+
+                    if attempt >= MAX_ATTEMPTS {
+                        return Err(FulfillmentError::TimeoutError(
+                            format!("Failed to send after {} attempts: {}", MAX_ATTEMPTS, err_str)
+                        ).into());
+                    }
+                    let backoff = 500 * 2u64.pow(attempt as u32 - 1);
+                    tokio::time::sleep(tokio::time::Duration::from_millis(backoff)).await;
+                    continue;
                 }
             }
         }
     }
-    
+
     Err(FulfillmentError::TimeoutError("Failed to fulfill request after max attempts".to_string()).into())
 }
 

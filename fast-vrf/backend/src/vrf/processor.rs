@@ -12,6 +12,8 @@ use crate::vrf::{fulfillment, types, utils, recovery, events};
 use crate::vrf::nonce_manager::NonceManager;
 use crate::vrf::metrics::VrfMetrics;
 use crate::vrf::types::VrfState;
+use crate::vrf::rpc_rate_limiter::RpcRateLimiter;
+use crate::vrf::tx_batcher::TransactionBatcher;
 
 /// Gas price cache to avoid frequent RPC calls
 pub struct GasPriceCache {
@@ -45,9 +47,9 @@ impl GasPriceCache {
     pub fn new_default() -> Self {
         Self::new(
             Duration::from_secs(3),
-            100_000_000_000, // 100 gwei minimum
-            900_000_000_000, // 900 gwei maximum
-            150_000_000_000, // 150 gwei default
+            10, // 10 wei minimum (Rise testnet uses very low gas prices)
+            1_000_000_000, // 1 gwei maximum
+            100, // 100 wei default
         )
     }
     
@@ -72,18 +74,24 @@ impl GasPriceCache {
     }
     
     /// Start a background task to update gas prices
-    pub fn start_price_ticker(&self, provider: Arc<Provider<Http>>) -> JoinHandle<()> {
+    pub fn start_price_ticker(&self, provider: Arc<Provider<Http>>, rate_limiter: Option<Arc<RpcRateLimiter>>) -> JoinHandle<()> {
         let price = self.price.clone();
         let last_update = self.last_update.clone();
         let min_gas_price = self.min_gas_price;
         let max_gas_price = self.max_gas_price;
         let default_gas_price = self.default_gas_price;
         let interval = self.update_interval;
-        
+
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(interval);
             loop {
                 interval.tick().await;
+                // Acquire rate limiter permit if available
+                let _permit = if let Some(ref rl) = rate_limiter {
+                    Some(rl.acquire().await)
+                } else {
+                    None
+                };
                 match provider.get_gas_price().await {
                     Ok(new_price) => {
                         let price_u64 = new_price.as_u64();
@@ -128,6 +136,7 @@ pub struct RequestProcessor {
     vrf_address: Address,
     _price_ticker: JoinHandle<()>,
     client: SignerMiddleware<Provider<Http>, LocalWallet>,
+    batcher: Option<Arc<TransactionBatcher>>,
 }
 
 impl RequestProcessor {
@@ -185,16 +194,16 @@ impl RequestProcessor {
             None => Arc::new(GasPriceCache::new_default()),
         };
         
-        let price_ticker = gas_price_cache.start_price_ticker(Arc::new(provider.clone()));
-        
+        let price_ticker = gas_price_cache.start_price_ticker(Arc::new(provider.clone()), None);
+
         // Create a semaphore to limit concurrent fulfillment tasks
         let semaphore = Arc::new(Semaphore::new(concurrency_limit));
-        
+
         info!("Initialized processor with {} concurrent request limit", concurrency_limit);
-        
+
         // Start metrics reporting
         metrics.start_reporting_task();
-        
+
         Ok(Self {
             contract,
             provider,
@@ -207,6 +216,7 @@ impl RequestProcessor {
             vrf_address,
             _price_ticker: price_ticker,
             client,
+            batcher: None,
         })
     }
 
@@ -238,16 +248,27 @@ impl RequestProcessor {
             gas_config.max_gas_price,
             gas_config.default_gas_price,
         ));
-        
-        // Start background gas price updates
-        let price_ticker = gas_price_cache.start_price_ticker(provider.clone());
-        
+
+        // Create global RPC rate limiter (limits concurrent outbound HTTP requests)
+        let rate_limiter = Arc::new(RpcRateLimiter::new(5));
+
+        // Create transaction batcher (batches eth_sendRawTransaction into single HTTP calls)
+        let batcher = Arc::new(TransactionBatcher::new(
+            rpc_url.clone(),
+            rate_limiter.clone(),
+            10,   // flush every 10ms
+            20,   // max 20 txs per batch
+        ));
+
+        // Start background gas price updates (rate-limited)
+        let price_ticker = gas_price_cache.start_price_ticker(provider.clone(), Some(rate_limiter.clone()));
+
         let semaphore = Arc::new(Semaphore::new(concurrency_limit));
         let vrf_state = Arc::new(Mutex::new(VrfState::new()));
         let metrics = Arc::new(VrfMetrics::new(monitoring_url));
-        
-        info!("✅ Created ULTRA-FAST RequestProcessor with {} concurrency, ultra-fast nonce tracking, and immediate gas price access", concurrency_limit);
-        
+
+        info!("Created ULTRA-FAST RequestProcessor: concurrency={}, rate_limit=5, batch_interval=10ms", concurrency_limit);
+
         Ok(RequestProcessor {
             contract: Arc::new(utils::create_contract(vrf_address, &client)?),
             provider: (*provider).clone(),
@@ -260,6 +281,7 @@ impl RequestProcessor {
             vrf_address,
             _price_ticker: price_ticker,
             client,
+            batcher: Some(batcher),
         })
     }
     
@@ -453,7 +475,8 @@ impl RequestProcessor {
         let rpc_url_clone = self.rpc_url.clone();
         let vrf_address_clone = self.vrf_address;
         let client_clone = self.client.clone();
-        
+        let batcher_clone = self.batcher.clone();
+
         // Spawn a new task to handle this request
         info!("🚀 Spawning parallel task for request #{}", request_id);
         tokio::spawn(async move {
@@ -549,12 +572,13 @@ impl RequestProcessor {
                 
                 // Process the VRF request with cached gas price
                 match fulfillment::process_vrf_request(
-                    &contract_clone, 
-                    request.clone(), 
-                    nonce.expect("Nonce should be valid here"), // Unwrap the Result<U256> to U256 
-                    Some(&nonce_manager_clone), 
+                    &contract_clone,
+                    request.clone(),
+                    nonce.expect("Nonce should be valid here"),
+                    Some(&nonce_manager_clone),
                     Some(&metrics_clone),
-                    Some(cached_gas_price)
+                    Some(cached_gas_price),
+                    batcher_clone.as_deref(),
                 ).await {
                     Ok(_) => {
                         metrics_clone.increment_success();
@@ -572,9 +596,15 @@ impl RequestProcessor {
                            err_str.contains("replacement transaction underpriced") || 
                            err_str.contains("transaction underpriced") {
                             
-                            info!("Nonce error detected for request #{}, resetting nonce and retrying", request_id);
-                            
-                            // Reset the nonce manager
+                            info!("Nonce error detected for request #{}, force-syncing nonce tracker", request_id);
+
+                            // Force-sync the ultra-fast nonce tracker with on-chain state
+                            if let Err(sync_err) = nonce_manager_clone
+                                .force_sync_ultra_fast(&provider_clone)
+                                .await {
+                                error!("Failed to force-sync ultra-fast nonce for request #{}: {}", request_id, sync_err);
+                            }
+                            // Also reset legacy tracker
                             if let Err(reset_err) = nonce_manager_clone
                                 .reset_nonce(client_clone.address(), "staging", &provider_clone)
                                 .await {
@@ -621,9 +651,9 @@ impl Default for GasPriceConfig {
     fn default() -> Self {
         Self {
             update_interval: Duration::from_secs(3),
-            min_gas_price: 100_000_000_000, // 100 gwei
-            max_gas_price: 900_000_000_000, // 900 gwei
-            default_gas_price: 150_000_000_000, // 150 gwei
+            min_gas_price: 10, // 10 wei (Rise testnet uses very low gas prices)
+            max_gas_price: 1_000_000_000, // 1 gwei maximum
+            default_gas_price: 100, // 100 wei default
         }
     }
 }

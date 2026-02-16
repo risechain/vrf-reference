@@ -64,8 +64,9 @@ pub fn detect_vrf_events_traditional(
         }
     };
 
-    // Check if this is an event notification
-    if json_data["method"] != "rise_subscription" || !json_data["params"].is_object() {
+    // Check if this is an event notification (support both eth_subscription and rise_subscription)
+    let method = json_data["method"].as_str().unwrap_or("");
+    if (method != "eth_subscription" && method != "rise_subscription") || !json_data["params"].is_object() {
         return None;
     }
 
@@ -160,7 +161,7 @@ struct PartialResult {
 impl PartialEvent {
     /// Check if this is a VRF request event
     fn is_vrf_event(&self) -> bool {
-        if self.method != "rise_subscription" {
+        if self.method != "eth_subscription" && self.method != "rise_subscription" {
             return false;
         }
         
@@ -231,8 +232,9 @@ pub fn detect_pre_confirmation_tx(message: &str) -> Option<Value> {
     };
 
     // Check if this is a pre-confirmation transaction notification
-    // Pre-confirmation data comes in via the 'rise_subscription' method with specific format
-    if json_data["method"] != "rise_subscription" || !json_data["params"].is_object() {
+    // Pre-confirmation data comes in via subscription method with specific format
+    let method = json_data["method"].as_str().unwrap_or("");
+    if (method != "eth_subscription" && method != "rise_subscription") || !json_data["params"].is_object() {
         return None;
     }
 
@@ -360,8 +362,9 @@ pub fn detect_request_fulfilled_event(message: &str) -> Option<U256> {
         }
     };
 
-    // Check if this is an event notification
-    if json_data["method"] != "rise_subscription" || !json_data["params"].is_object() {
+    // Check if this is an event notification (support both eth_subscription and rise_subscription)
+    let method = json_data["method"].as_str().unwrap_or("");
+    if (method != "eth_subscription" && method != "rise_subscription") || !json_data["params"].is_object() {
         return None;
     }
 
