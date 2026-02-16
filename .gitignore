@@ -1,0 +1,79 @@
+# Compiler files
+cache/
+out/
+target/
+
+# Ignores development broadcast logs
+!/broadcast
+/broadcast/*/31337/
+/broadcast/**/dry-run/
+
+# Docs
+docs/
+
+# Dotenv file
+.env
+.env.*
+!.env.example
+
+# Fast VRF and related directories
+fast-vrf/backend/target/
+fast-vrf/backend/.cargo/
+fast-vrf/monitoring/target/
+fast-vrf/monitoring/.cargo/
+fast-vrf/*/target/
+**/*.rs.bk
+**/Cargo.lock
+
+# Forge build files
+smartcontracts/out/
+smartcontracts/cache/
+smartcontracts/contracts/broadcast/
+smartcontracts/lib/
+smartcontracts/forge-std/
+
+smartcontracts/contracts/lib/
+smartcontracts/contracts/cache/
+smartcontracts/contracts/out/
+smartcontracts/contracts/broadcast/
+smartcontracts/contracts/forget-std/
+smartcontracts/contracts/forge-std/
+
+# OS files
+.DS_Store
+**/.DS_Store
+
+# Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Deployment files
+*deployment*.json
+
+# Backup files
+**/*.bak
+**/*.bak*
+**/*.original
+
+# Node.js
+node_modules/
+
+# Misc
+toDo.txt
+flattened_code.md
+website/.gitignore
+ts-helpers/
+
+# Specific JSON files to keep
+!package.json
+!package-lock.json
+!tsconfig.json
+!config.json
+
+# Results
+*.csv
+flatten_codebase.py
+flattened-backend.md
+flattened.md

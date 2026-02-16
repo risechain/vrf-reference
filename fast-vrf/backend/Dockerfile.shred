@@ -1,0 +1,51 @@
+FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+
+# Set RUSTFLAGS for SIMD compatibility
+# Using native CPU features for the build environment
+ENV RUSTFLAGS="-C target-cpu=x86-64-v2"
+
+# Build dependencies - this is the caching Docker layer!
+RUN cargo chef cook --release --recipe-path recipe.json
+# Build application
+COPY . .
+# Explicitly build the shred backend binary
+RUN cargo build --release --bin shred_backend
+# Verify the binary exists
+RUN ls -la /app/target/release/
+
+# We do not need the Rust toolchain to run the binary!
+FROM debian:bookworm-slim AS runtime
+WORKDIR /app
+
+# Install required dependencies
+RUN apt-get update && apt-get install -y ca-certificates && rm -rf /var/lib/apt/lists/*
+
+# Copy the binary and rename it to avoid any confusion
+COPY --from=builder /app/target/release/shred_backend /usr/local/bin/shred-backend
+
+# Set environment variables
+ENV RUST_LOG=info
+
+# Expose ports for health and metrics servers
+EXPOSE 8081 8082
+
+# Required environment variables (set via Fly secrets or [env] in fly.shred.toml):
+#   - RPC_URL
+#   - INDEXING_RPC (or WS_URL)
+#   - VRF_ADDRESS
+#   - PRIVATE_KEY (set as a Fly secret)
+#   - DICE_GAME_ADDRESS
+#   - PORT (default: 8081)
+#   - USE_STAGING (set to "true" for staging)
+#   - MONITORING_URL (optional)
+
+# Run the binary
+CMD ["/usr/local/bin/shred-backend"]

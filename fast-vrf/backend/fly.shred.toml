@@ -1,0 +1,38 @@
+# fly.toml app configuration file for shred-vrf
+app = "shred-vrf"
+primary_region = "iad"
+kill_signal = "SIGINT"
+kill_timeout = 5
+
+# No need to specify a builder - Fly.io will detect the Dockerfile automatically
+
+[env]
+  # Core runtime environment variables
+  RUST_LOG = "info"
+  PORT = "8081"
+  USE_STAGING = "false"
+  # Monitoring service URL (optional - set to empty to disable)
+  MONITORING_URL = ""
+  # PostgreSQL for analytics (internal connection)
+  DATABASE_URL = "postgres://postgres:w3LMUfjShDf3qvx@vrf-postgres.flycast:5432/vrf_analytics"
+  # These should match your current testnet deployment
+  RPC_URL = "https://indexing.testnet.riselabs.xyz/"
+  INDEXING_RPC = "wss://indexing.testnet.riselabs.xyz/ws"
+  VRF_ADDRESS = "0x9d57aB4517ba97349551C876a01a7580B1338909"
+  DICE_GAME_ADDRESS = "0x1f2BF05A2939A02AeF93e1f5C46a6353FbCc9599"
+  # The following are legacy/compat vars, keep for reference
+  STAGING_RPC = "https://staging.riselabs.xyz"
+  STAGING_INDEXING_RPC = "wss://staging.riselabs.xyz/ws"
+  STAGING_VRF_ADDRESS = "0x81c5CB80aB783cc4CE654db682D0ed26f2293dE6"
+  STAGING_DICE_GAME_ADDRESS = "0x4b896840C7da9e0c018882756336e6d963D0e2cA"
+  # PRIVATE_KEY and other secrets should be set using 'fly secrets set' and not stored here.
+
+[processes]
+  app = "/usr/local/bin/shred-backend"
+
+# No additional services needed - health check runs on PORT (8081)
+
+[[vm]]
+  cpu_kind = "performance"  # Use performance CPUs for lower latency
+  cpus = 2                  # Increase to 2 CPUs for better concurrency
+  memory = "4gb"           # Increase memory for better caching and processing

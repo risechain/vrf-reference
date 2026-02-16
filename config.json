@@ -1,0 +1,24 @@
+{
+  "environments": {
+    "testnet": {
+      "rpc": "https://testnet.riselabs.xyz/",
+      "websocket_rpc": "wss://indexing.testnet.riselabs.xyz/ws",
+      "contracts": {
+        "vrf_coordinator": "0xe757F76f49bCBe50E1e2d322EFcC457463341d3A",
+        "dice_game": "0xb8971734FE2889b10d62df5Bb360628eb6f46b33"
+      }
+    },
+    "staging": {
+      "rpc": "https://staging.riselabs.xyz/",
+      "websocket_rpc": "wss://staging.riselabs.xyz/ws",
+      "contracts": {
+        "vrf_coordinator": "0x81c5CB80aB783cc4CE654db682D0ed26f2293dE6",
+        "dice_game": "0x4b896840C7da9e0c018882756336e6d963D0e2cA"
+      }
+    }
+  },
+  "default_environment": "testnet",
+  "account": {
+    "backend_address": "0x6892850197B4e69514Fd6196477B763570ab23F5"
+  }
+}

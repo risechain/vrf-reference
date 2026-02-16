@@ -1,0 +1,36 @@
+[package]
+name = "vrf-backend"
+version = "0.1.0"
+edition = "2021"
+default-run = "shred_backend"
+
+[dependencies]
+ethers = { version = "2.0", features = ["ws", "rustls"] }
+dotenvy = "0.15"
+tokio = { version = "1.0", features = ["full"] }
+rand = "0.8"
+anyhow = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+clap = { version = "4.4", features = ["derive"] }
+futures = "0.3"
+hyper = { version = "0.14", features = ["server", "http1", "tcp"] }
+sha2 = "0.10.8"
+rand_chacha = "0.3.1"
+# Added for Shred API implementation
+tokio-tungstenite = "0.20.1"
+url = "2.5"
+hex = "0.4.3"
+# Added for error handling
+thiserror = "1.0"
+# Added for monitoring service integration
+reqwest = { version = "0.11", features = ["json"] }
+# Added for zero-copy JSON parsing
+simd-json = "0.7"
+chrono = "0.4"
+ws = "0.9"
+async-trait = "0.1"
+log = "0.4" # Added this line
+uuid = { version = "1.6", features = ["v4", "serde"] }

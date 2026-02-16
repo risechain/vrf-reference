@@ -1,0 +1,7 @@
+fly.toml
+.git/
+/target
+.idea
+.vscode
+**/*.rs.bk
+Cargo.lock
