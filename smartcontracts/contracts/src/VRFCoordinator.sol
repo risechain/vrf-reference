@@ -127,10 +127,24 @@ contract VRFCoordinator {
         if (v < 27) {
             v += 27;
         }
-        
+
+        // Reject signatures whose s value lies in the upper half of the curve order. Every ECDSA
+        // signature has a second, equally valid encoding, and rejecting the high-s form makes the
+        // accepted proof for a given fulfillment unique.
+        require(
+            uint256(s) <= 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0,
+            "invalid proof s value"
+        );
+
         // Recover the signer's address
         address signer = ecrecover(dataHash, v, r, s);
-        
+
+        // ecrecover returns the zero address when the signature is malformed. Reject that case
+        // explicitly instead of comparing the hash of the zero address against the stored value.
+        if (signer == address(0)) {
+            return false;
+        }
+
         // Hash the signer's address to compare with stored public key hash
         bytes32 signerHash = keccak256(abi.encodePacked(signer));
         
