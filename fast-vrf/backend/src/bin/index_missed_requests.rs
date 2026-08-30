@@ -11,6 +11,12 @@ use rand_chacha::ChaCha20Rng;
 use rand::SeedableRng;
 use rand::RngCore;
 
+/// Domain separation tag for VRF seed derivation.
+///
+/// This must match the tag used by `vrf::fulfillment` so that a request recovered here yields
+/// the same random numbers the live backend would have produced.
+const VRF_SEED_DOMAIN: &[u8] = b"RISE-VRF-SEED-v1";
+
 // CLI arguments
 #[derive(Parser, Debug)]
 #[clap(author, version, about = "Index and fulfill missed VRF requests")]
@@ -288,10 +294,11 @@ async fn main() -> Result<()> {
         } else {
             // In dry run mode, just show what would be generated
             let random_numbers = generate_random_numbers(
-                request.request_id, 
-                request.client_seed, 
+                client.signer(),
+                request.request_id,
+                request.client_seed,
                 request.num_numbers
-            );
+            )?;
             
             info!(
                 "[DRY RUN] Would submit random numbers for request #{}: {}", 
@@ -419,21 +426,23 @@ async fn process_vrf_request(
     info!("Generating {} random numbers for request #{} with client seed: {}", 
           num_to_generate, request.request_id, request.client_seed);
     
-    // Generate random numbers using the request details
-    let random_numbers = generate_random_numbers(
-        request.request_id, 
-        request.client_seed, 
-        request.num_numbers
-    );
-    
-    info!("Submitting random numbers for request #{}: {}", 
-         request.request_id, 
-         random_numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "));
-    
-    // Get the provider for client operations
+    // Get the provider for client operations. The signer is needed before random number
+    // generation because the PRNG seed is bound to the backend's private key.
     let provider = contract.client();
     let wallet = provider.signer();
-    
+
+    // Generate random numbers using the request details
+    let random_numbers = generate_random_numbers(
+        wallet,
+        request.request_id,
+        request.client_seed,
+        request.num_numbers
+    )?;
+
+    info!("Submitting random numbers for request #{}: {}",
+         request.request_id,
+         random_numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "));
+
     info!("Generating proof using backend private key");
     
     // Create the message hash (this is what Solidity will verify with ecrecover)
@@ -608,28 +617,54 @@ async fn process_vrf_request(
 }
 
 // Helper function to generate random numbers
-fn generate_random_numbers(request_id: U256, client_seed: U256, num_numbers: u32) -> Vec<u64> {
+//
+// The seed is bound to the backend's private key so that the outcome cannot be predicted from
+// the publicly visible request id and client seed. See `vrf::fulfillment` for the same
+// derivation, which this function must stay byte-for-byte compatible with.
+fn generate_random_numbers(
+    wallet: &LocalWallet,
+    request_id: U256,
+    client_seed: U256,
+    num_numbers: u32,
+) -> Result<Vec<u64>> {
     info!("Generating random numbers for request_id={}, client_seed={}", request_id, client_seed);
-    
+
     // Create a deterministic seed based on the request ID and client seed
     // First convert both U256 values to byte arrays
     let mut request_id_bytes = [0u8; 32];
     request_id.to_big_endian(&mut request_id_bytes);
-    
+
     let mut client_seed_bytes = [0u8; 32];
     client_seed.to_big_endian(&mut client_seed_bytes);
-    
+
+    // Sign a domain-separated digest of the request to obtain secret entropy. Both the request
+    // id and the client seed are public, so they cannot be the only inputs to the seed.
+    let seed_commitment = keccak256(
+        [
+            VRF_SEED_DOMAIN,
+            request_id_bytes.as_slice(),
+            client_seed_bytes.as_slice(),
+        ]
+        .concat(),
+    );
+    let seed_signature = wallet.sign_hash(ethers::types::H256::from(seed_commitment))?;
+    let mut seed_entropy = [0u8; 64];
+    seed_signature.r.to_big_endian(&mut seed_entropy[0..32]);
+    seed_signature.s.to_big_endian(&mut seed_entropy[32..64]);
+
     // Combine them and hash to create a deterministic seed
     let mut hasher = Sha256::new();
+    hasher.update(VRF_SEED_DOMAIN);
+    hasher.update(seed_entropy);
     hasher.update(request_id_bytes);
     hasher.update(client_seed_bytes);
     let seed = hasher.finalize();
-    
+
     // Use the derived seed to generate deterministic random numbers
     let mut seed_array = [0u8; 32];
     seed_array.copy_from_slice(&seed);
     let mut deterministic_rng = ChaCha20Rng::from_seed(seed_array);
-    
+
     let mut random_numbers = Vec::with_capacity(num_numbers as usize);
     for _ in 0..num_numbers {
         let mut number_bytes = [0u8; 8];
@@ -637,7 +672,7 @@ fn generate_random_numbers(request_id: U256, client_seed: U256, num_numbers: u32
         let random_number = u64::from_be_bytes(number_bytes);
         random_numbers.push(random_number);
     }
-    
+
     // Ensure we have at least one random number
     if random_numbers.is_empty() {
         let mut bytes = [0u8; 8];
@@ -645,8 +680,8 @@ fn generate_random_numbers(request_id: U256, client_seed: U256, num_numbers: u32
         random_numbers.push(u64::from_be_bytes(bytes));
         info!("Added fallback random number to ensure non-empty array");
     }
-    
-    random_numbers
+
+    Ok(random_numbers)
 }
 
 // Helper function to handle common transaction errors and update nonce if needed

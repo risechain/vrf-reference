@@ -13,6 +13,13 @@ use ethers::utils::{keccak256, hex};
 use super::metrics::VrfMetrics;
 use super::tx_batcher::TransactionBatcher;
 
+/// Domain separation tag for VRF seed derivation.
+///
+/// The tag keeps the seed derivation hash distinct from every other hash the backend computes,
+/// so a value produced here can never be reinterpreted as a signature over transaction data or
+/// over the fulfillment payload.
+const VRF_SEED_DOMAIN: &[u8] = b"RISE-VRF-SEED-v1";
+
 /// Custom error types for VRF fulfillment operations
 #[derive(Debug)]
 pub enum FulfillmentError {
@@ -97,20 +104,44 @@ pub async fn process_vrf_request(
     info!("Generating {} random numbers for request #{} with client seed: {}", 
          num_to_generate, request.request_id, request.client_seed);
     
-    // Generate random numbers using deterministic PRNG
-    // Hash the request_id and client_seed to create a secure seed
-    let mut hasher = Sha256::new();
-    
+    // Get the provider for client operations. The signer has to be resolved before the random
+    // numbers are generated, because the PRNG seed is bound to the backend's private key.
+    let provider = contract.client();
+    let wallet = provider.signer();
+
     // Convert U256 to bytes for hashing (using a 32-byte array)
     let mut request_id_bytes = [0u8; 32];
     let mut client_seed_bytes = [0u8; 32];
     request.request_id.to_big_endian(&mut request_id_bytes);
     request.client_seed.to_big_endian(&mut client_seed_bytes);
-    
+
+    // Derive secret, request-specific entropy. The request id and the client seed are both
+    // public on chain the moment the request is raised, so hashing only those two values would
+    // let anybody recompute the outcome before the fulfillment transaction lands. Signing a
+    // domain-separated digest of the request with the backend key yields a value that is still
+    // deterministic for a given request (ECDSA nonces are derived per RFC 6979, so recovery
+    // reruns reproduce it) but that cannot be predicted without the private key.
+    let seed_commitment = keccak256(
+        [
+            VRF_SEED_DOMAIN,
+            request_id_bytes.as_slice(),
+            client_seed_bytes.as_slice(),
+        ]
+        .concat(),
+    );
+    let seed_signature = wallet.sign_hash(ethers::types::H256::from(seed_commitment))?;
+    let mut seed_entropy = [0u8; 64];
+    seed_signature.r.to_big_endian(&mut seed_entropy[0..32]);
+    seed_signature.s.to_big_endian(&mut seed_entropy[32..64]);
+
+    // Generate random numbers using a deterministic PRNG keyed by the secret entropy above.
+    let mut hasher = Sha256::new();
+    hasher.update(VRF_SEED_DOMAIN);
+    hasher.update(&seed_entropy);
     hasher.update(&request_id_bytes);
     hasher.update(&client_seed_bytes);
     let seed = hasher.finalize();
-    
+
     // Create deterministic RNG from seed
     let mut seed_array = [0u8; 32];
     seed_array.copy_from_slice(&seed);
@@ -127,11 +158,7 @@ pub async fn process_vrf_request(
     info!("Submitting random numbers for request #{}: {}", 
          request.request_id, 
          random_numbers.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(", "));
-    
-    // Get the provider for client operations
-    let provider = contract.client();
-    let wallet = provider.signer();
-    
+
     info!("Generating proof using backend private key");
     
     // Create the message hash (matches Solidity's keccak256(abi.encode(requestId, clientSeed, randomNumbers)))
